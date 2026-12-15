@@ -1,0 +1,11 @@
+# local data — never commit (contains personal service URLs)
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# build artifact
+selfhost-ui
+
+# private seed — personal service list, never commit
+seed.json

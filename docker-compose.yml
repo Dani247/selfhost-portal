@@ -1,0 +1,12 @@
+services:
+  selfhost-ui:
+    build: .
+    container_name: selfhost-ui
+    ports:
+      - "8082:8080"
+    environment:
+      DB_PATH: /data/services.db
+    volumes:
+      - ./data:/data
+      # - ./seed.json:/app/seed.json:ro   # optional: private seed for fresh installs
+    restart: unless-stopped

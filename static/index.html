@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Self-Host UI</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header>
+  <h1>Self<span>Host</span> UI</h1>
+  <div class="search">
+    <input id="search" type="text" placeholder="Search services..." autocomplete="off">
+  </div>
+  <div class="toolbar">
+    <button id="refresh-btn" title="Re-check all statuses">&#8635; Check</button>
+    <button id="add-btn" class="primary">+ Add Service</button>
+    <button id="import-btn" title="Import JSON config">Import</button>
+    <button id="export-btn" title="Export JSON config">Export</button>
+  </div>
+</header>
+
+<div class="chips" id="chips"></div>
+
+<main>
+  <div class="grid" id="grid"></div>
+  <div class="empty" id="empty" style="display:none">
+    <div class="big">&#128230;</div>
+    <div>No services yet. Click <b>+ Add Service</b> to get started.</div>
+  </div>
+</main>
+
+<footer>
+  <span id="last-check">Status not checked yet</span>
+  <span>
+    <a id="reset-link">Reset to defaults</a>
+    &nbsp;&middot;&nbsp;
+    <span id="count"></span>
+  </span>
+</footer>
+
+<!-- Add/Edit modal -->
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal">
+    <h2 id="modal-title">Add Service</h2>
+    <div>
+      <label for="f-name">Name</label>
+      <input id="f-name" type="text" placeholder="e.g. Jellyfin" autocomplete="off">
+    </div>
+    <div>
+      <label for="f-url">URL</label>
+      <input id="f-url" type="text" placeholder="e.g. http://192.168.1.10:8096" autocomplete="off">
+    </div>
+    <div>
+      <label for="f-cat">Category (optional)</label>
+      <input id="f-cat" type="text" placeholder="e.g. Media, Home, Dev" autocomplete="off">
+    </div>
+    <div>
+      <label for="f-desc">Description (optional)</label>
+      <textarea id="f-desc" rows="2" placeholder="What does this service do?"></textarea>
+    </div>
+    <div class="err" id="modal-err"></div>
+    <div class="actions">
+      <button id="modal-cancel">Cancel</button>
+      <button id="modal-save" class="primary">Save</button>
+    </div>
+  </div>
+</div>
+
+<input type="file" id="import-file" accept=".json" style="display:none">
+
+<script>
+(function () {
+  "use strict";
+
+  const STORAGE_KEY = "selfhostui.services.v1";
+  const CHECK_TIMEOUT_MS = 5000;
+  const CHECK_INTERVAL_MS = 60000;
+
+  // No built-in defaults — the list lives in the backend DB (or a private seed.json).
+  const DEFAULT_SERVICES = [];
+
+  let services = load();
+  let statusMap = {};   // id -> "online" | "offline" | "unknown" | "checking"
+  let activeCategory = "all";
+  let searchTerm = "";
+  let editId = null;    // null = add mode
+  let useApi = false;   // true when served by the Go backend
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return arr.map(normalize);
+      }
+    } catch (e) { /* corrupt storage -> defaults */ }
+    return DEFAULT_SERVICES.map(normalize);
+  }
+
+  function save() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(services));
+  }
+
+  function normalize(s) {
+    let url = (s.url || "").trim();
+    if (url && !/^https?:\/\//i.test(url)) url = "http://" + url;
+    return {
+      id: s.id || (s.name + "|" + url + "|" + Math.random().toString(36).slice(2, 8)),
+      name: (s.name || "Unnamed").trim(),
+      url: url,
+      category: (s.category || "").trim(),
+      description: (s.description || "").trim(),
+    };
+  }
+
+  function uid() {
+    return "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
+  // ---------- backend API ----------
+  // When served by the Go backend, services persist in SQLite (shared across
+  // devices). When opened as a plain file, fetch() fails and we fall back to
+  // localStorage so the page still works standalone.
+
+  async function apiInit() {
+    try {
+      const res = await fetch("api/services", { headers: { Accept: "application/json" } });
+      if (!res.ok) return null;
+      const data = await res.json();
+      useApi = true;
+      return data.services || [];
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function apiRequest(path, opts) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try {
+        const e = await res.json();
+        if (e.error) msg = e.error;
+      } catch (_) { /* non-JSON error body */ }
+      throw new Error(msg);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+  }
+
+  async function removeService(s) {
+    if (!confirm("Delete service \"" + s.name + "\"?")) return;
+    if (useApi) {
+      try {
+        await apiRequest("api/services/" + encodeURIComponent(s.id), { method: "DELETE" });
+      } catch (e) {
+        alert("Delete failed: " + e.message);
+        return;
+      }
+    }
+    services = services.filter(x => x.id !== s.id);
+    save();
+    renderChips();
+    renderGrid();
+  }
+
+  // ---------- rendering ----------
+
+  const grid = document.getElementById("grid");
+  const emptyEl = document.getElementById("empty");
+  const chipsEl = document.getElementById("chips");
+
+  function categories() {
+    const set = new Set();
+    services.forEach(s => { if (s.category) set.add(s.category); });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+
+  function renderChips() {
+    const cats = categories();
+    let html = `<div class="chip ${activeCategory === "all" ? "active" : ""}" data-cat="all">All</div>`;
+    cats.forEach(c => {
+      html += `<div class="chip ${activeCategory === c ? "active" : ""}" data-cat="${escapeHtml(c)}">${escapeHtml(c)}</div>`;
+    });
+    chipsEl.innerHTML = html;
+    [...chipsEl.children].forEach(chip => {
+      chip.addEventListener("click", () => {
+        activeCategory = chip.dataset.cat;
+        renderChips();
+        renderGrid();
+      });
+    });
+  }
+
+  function filtered() {
+    return services.filter(s => {
+      if (activeCategory !== "all" && s.category !== activeCategory) return false;
+      if (!searchTerm) return true;
+      const t = searchTerm.toLowerCase();
+      return (s.name + " " + s.url + " " + s.category).toLowerCase().includes(t);
+    });
+  }
+
+  function renderGrid() {
+    const list = filtered();
+    grid.innerHTML = "";
+    emptyEl.style.display = (services.length === 0) ? "block" : "none";
+
+    list.forEach(s => {
+      grid.appendChild(buildCard(s));
+    });
+
+    document.getElementById("count").textContent =
+      services.length + " service" + (services.length === 1 ? "" : "s");
+  }
+
+  function buildCard(s) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.dataset.id = s.id;
+
+    const origin = safeOrigin(s.url);
+    const favicon = origin ? origin + "/favicon.ico" : "";
+
+    const letter = escapeHtml((s.name || "?").charAt(0).toUpperCase());
+    const st = statusMap[s.id] || "unknown";
+
+    card.innerHTML = `
+      <button class="del-btn" title="Delete">&#10005;</button>
+      <button class="edit-btn" title="Edit">&#9998;</button>
+      <div class="row1">
+        <img class="icon" src="${escapeAttr(favicon)}"
+             onerror="this.outerHTML='<div class=\\'icon-fallback\\'>${letter}</div>'" alt="">
+        <div>
+          <div class="name">${escapeHtml(s.name)}</div>
+          <div class="url">${escapeHtml(s.url)}</div>
+        </div>
+      </div>
+      ${s.description ? `<div class="desc">${escapeHtml(s.description)}</div>` : ""}
+      <div class="row2">
+        <span class="badge ${st}" data-badge>
+          <span class="dot"></span>
+          <span class="st-text">${statusLabel(st)}</span>
+        </span>
+        ${s.category ? `<span class="cat">${escapeHtml(s.category)}</span>` : ""}
+      </div>
+    `;
+
+    card.addEventListener("click", (e) => {
+      if (e.target.closest(".edit-btn, .del-btn")) return;
+      window.open(s.url, "_blank", "noopener");
+    });
+    card.querySelector(".edit-btn").addEventListener("click", () => openModal(s));
+    card.querySelector(".del-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeService(s);
+    });
+
+    return card;
+  }
+
+  function updateBadges() {
+    document.querySelectorAll(".card").forEach(card => {
+      const st = statusMap[card.dataset.id] || "unknown";
+      const badge = card.querySelector("[data-badge]");
+      if (badge) {
+        badge.className = "badge " + st;
+        badge.querySelector(".st-text").textContent = statusLabel(st);
+      }
+    });
+    const online = Object.values(statusMap).filter(v => v === "online").length;
+    document.getElementById("last-check").textContent =
+      "Last check: " + new Date().toLocaleTimeString() +
+      (services.length ? " \u00b7 " + online + "/" + services.length + " online" : "");
+  }
+
+  function statusLabel(st) {
+    return { online: "Online", offline: "Offline", checking: "Checking...", unknown: "Unknown" }[st] || "Unknown";
+  }
+
+  function safeOrigin(url) {
+    try { return new URL(url).origin; } catch (e) { return ""; }
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+  function escapeAttr(s) { return escapeHtml(s); }
+
+  // ---------- status checking ----------
+  // Uses fetch with mode "no-cors": request resolves (opaque) if the server is
+  // reachable, rejects if connection fails. Auth-gated or non-GET-friendly
+  // services still count as reachable, which is what we want here.
+
+  function checkAll() {
+    services.forEach(checkOne);
+  }
+
+  function checkOne(s) {
+    if (!s.url) return;
+    statusMap[s.id] = "checking";
+    updateBadges();
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CHECK_TIMEOUT_MS);
+
+    fetch(s.url, { mode: "no-cors", cache: "no-store", signal: ctrl.signal })
+      .then(() => { statusMap[s.id] = "online"; })
+      .catch(() => { statusMap[s.id] = "offline"; })
+      .finally(() => {
+        clearTimeout(timer);
+        updateBadges();
+      });
+  }
+
+  // ---------- modal ----------
+
+  const backdrop = document.getElementById("modal-backdrop");
+  const fUrl = document.getElementById("f-url");
+
+  function openModal(s) {
+    editId = s ? s.id : null;
+    document.getElementById("modal-title").textContent = s ? "Edit Service" : "Add Service";
+    document.getElementById("f-name").value = s ? s.name : "";
+    fUrl.value = s ? s.url : "";
+    document.getElementById("f-cat").value = s ? s.category : "";
+    document.getElementById("f-desc").value = s ? (s.description || "") : "";
+    document.getElementById("modal-err").style.display = "none";
+    backdrop.classList.add("open");
+    document.getElementById("f-name").focus();
+  }
+
+  function closeModal() {
+    backdrop.classList.remove("open");
+    editId = null;
+  }
+
+  document.getElementById("modal-save").addEventListener("click", async () => {
+    const name = document.getElementById("f-name").value.trim();
+    let url = fUrl.value.trim();
+    const cat = document.getElementById("f-cat").value.trim();
+    const desc = document.getElementById("f-desc").value.trim();
+
+    const err = document.getElementById("modal-err");
+    if (!name || !url) {
+      err.textContent = "Name and URL are required.";
+      err.style.display = "block";
+      return;
+    }
+    try {
+      new URL(/^https?:\/\//i.test(url) ? url : "http://" + url);
+    } catch (e) {
+      err.textContent = "Invalid URL.";
+      err.style.display = "block";
+      return;
+    }
+
+    if (editId) {
+      const idx = services.findIndex(x => x.id === editId);
+      const updated = { ...services[idx], name, url: normalizeUrl(url), category: cat, description: desc };
+      if (useApi) {
+        try {
+          const data = await apiRequest("api/services/" + encodeURIComponent(updated.id), {
+            method: "PUT", body: JSON.stringify(updated),
+          });
+          services[idx] = data.service;
+        } catch (e) {
+          err.textContent = "Save failed: " + e.message;
+          err.style.display = "block";
+          return;
+        }
+      } else {
+        services[idx] = updated;
+      }
+    } else {
+      const draft = normalize({ id: uid(), name, url, category: cat, description: desc });
+      if (useApi) {
+        try {
+          const data = await apiRequest("api/services", { method: "POST", body: JSON.stringify(draft) });
+          services.push(data.service);
+        } catch (e) {
+          err.textContent = "Save failed: " + e.message;
+          err.style.display = "block";
+          return;
+        }
+      } else {
+        services.push(draft);
+      }
+    }
+    save(); // localStorage mirror — keeps the file:// fallback in sync
+    closeModal();
+    renderChips();
+    renderGrid();
+    checkAll();
+  });
+
+  function normalizeUrl(url) {
+    return /^https?:\/\//i.test(url) ? url : "http://" + url;
+  }
+
+  document.getElementById("modal-cancel").addEventListener("click", closeModal);
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) closeModal(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && backdrop.classList.contains("open")) closeModal();
+  });
+
+  // ---------- search ----------
+
+  document.getElementById("search").addEventListener("input", (e) => {
+    searchTerm = e.target.value.trim().toLowerCase();
+    renderGrid();
+  });
+
+  // ---------- toolbar ----------
+
+  document.getElementById("add-btn").addEventListener("click", () => openModal(null));
+  document.getElementById("refresh-btn").addEventListener("click", checkAll);
+
+  document.getElementById("export-btn").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(services, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "selfhost-ui-services.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  document.getElementById("import-btn").addEventListener("click", () => {
+    document.getElementById("import-file").click();
+  });
+
+  document.getElementById("import-file").addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const arr = JSON.parse(reader.result);
+        if (!Array.isArray(arr)) throw new Error("not an array");
+        if (!confirm("Import will replace your current list. Continue?")) return;
+        const list = arr.map(normalize);
+        if (useApi) {
+          const data = await apiRequest("api/services", {
+            method: "PUT", body: JSON.stringify({ services: list }),
+          });
+          services = (data.services || []).map(normalize);
+        } else {
+          services = list;
+        }
+        save();
+        statusMap = {};
+        renderChips();
+        renderGrid();
+        checkAll();
+      } catch (err) {
+        alert("Import failed: " + err.message);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  });
+
+  document.getElementById("reset-link").addEventListener("click", async () => {
+    if (!confirm("Reset to default services? Your custom list will be lost.")) return;
+    if (useApi) {
+      try {
+        const def = await apiRequest("api/defaults");
+        const data = await apiRequest("api/services", {
+          method: "PUT", body: JSON.stringify({ services: def.services || [] }),
+        });
+        services = (data.services || []).map(normalize);
+      } catch (e) {
+        alert("Reset failed: " + e.message);
+        return;
+      }
+    } else {
+      services = DEFAULT_SERVICES.map(normalize);
+    }
+    save();
+    statusMap = {};
+    renderChips();
+    renderGrid();
+    checkAll();
+  });
+
+  // ---------- init ----------
+
+  (async function init() {
+    const remote = await apiInit();
+    services = remote ? remote.map(normalize) : load();
+    renderChips();
+    renderGrid();
+    checkAll();
+    setInterval(checkAll, CHECK_INTERVAL_MS);
+  })();
+})();
+</script>
+</body>
+</html>
